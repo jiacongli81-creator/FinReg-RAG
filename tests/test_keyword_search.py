@@ -1,11 +1,14 @@
 """Check that standalone search ranks source chunks without invoking question answering."""
 
 import unittest
+import tempfile
+from pathlib import Path
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
 from app.main import app
+from app import auth_store
 from app.services.search import search_keywords
 
 
@@ -18,6 +21,25 @@ def row(chunk_id: str, content: str, title: str = "测试制度") -> dict:
 
 
 class KeywordSearchTests(unittest.TestCase):
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory(dir='data')
+        self.original_path = auth_store.PATH
+        self.original_backend = auth_store.AUTH_BACKEND
+        auth_store.PATH = Path(self.folder.name) / 'auth.db'
+        auth_store.AUTH_BACKEND = 'sqlite'
+        auth_store.create_user('reader', 'reader-password-123', 'user')
+
+    def tearDown(self):
+        auth_store.PATH = self.original_path
+        auth_store.AUTH_BACKEND = self.original_backend
+        self.folder.cleanup()
+
+    def client(self):
+        client = TestClient(app)
+        response = client.post('/auth/login', json={'username': 'reader', 'password': 'reader-password-123'})
+        self.assertEqual(response.status_code, 200)
+        return client
+
     def test_matches_and_returns_source_metadata(self):
         chunks = [row("hit", "存款保险保障存款人权益。"), row("miss", "证券市场交易规则。")]
         with patch("app.services.search.get_search_chunks", return_value=chunks) as get_chunks:
@@ -29,7 +51,7 @@ class KeywordSearchTests(unittest.TestCase):
         self.assertGreater(results[0]["score"], 0)
 
     def test_api_uses_keyword_search_only(self):
-        client = TestClient(app)
+        client = self.client()
         with patch("app.main.search_keywords", return_value=[{
             "document_id": "doc-1", "title": "测试制度", "chunk_id": "hit",
             "page": 2, "section": None, "score": 1.5, "content": "存款保险",
@@ -44,7 +66,7 @@ class KeywordSearchTests(unittest.TestCase):
         search.assert_called_once_with("存款保险", limit=10, only_valid=False)
 
     def test_rejects_blank_and_invalid_limit(self):
-        client = TestClient(app)
+        client = self.client()
         self.assertEqual(client.get("/search", params={"query": "   "}).status_code, 422)
         self.assertEqual(client.get("/search", params={"query": "存款", "limit": 0}).status_code, 422)
 

@@ -13,6 +13,17 @@ services:
       timeout: 5s
       retries: 20
 
+  auth-init:
+    image: mysql:8.0.44
+    env_file: ./docker/mysql.env
+    entrypoint: ["/bin/sh", "/init-auth-db.sh"]
+    volumes:
+      - ./docker/init-auth-db.sh:/init-auth-db.sh:ro
+    depends_on:
+      mysql:
+        condition: service_healthy
+    restart: "no"
+
   milvus:
     image: milvusdb/milvus:v2.6.11
     command: ["milvus", "run", "standalone"]
@@ -72,12 +83,15 @@ services:
   api:
     image: finreg-rag:local
     build: .
+    restart: unless-stopped
     env_file: ./docker/api.env
     environment:
       DATABASE_BACKEND: mysql
       MYSQL_HOST: mysql
       MYSQL_PORT: "3306"
       MYSQL_DATABASE: finreg_rag
+      AUTH_DATABASE_BACKEND: mysql
+      MODEL_CONTROL_PATH: /app/data/model_control_docker.db
       VECTOR_BACKEND: milvus
       MILVUS_URI: http://milvus:19530
       MILVUS_COLLECTION: financial_chunks
@@ -104,6 +118,8 @@ services:
     depends_on:
       mysql:
         condition: service_healthy
+      auth-init:
+        condition: service_completed_successfully
       milvus:
         condition: service_healthy
       ollama-init:
@@ -119,12 +135,15 @@ services:
   api-local:
     image: finreg-rag:local
     profiles: [local-llm]
+    restart: unless-stopped
     env_file: ./docker/api.env
     environment:
       DATABASE_BACKEND: mysql
       MYSQL_HOST: mysql
       MYSQL_PORT: "3306"
       MYSQL_DATABASE: finreg_rag
+      AUTH_DATABASE_BACKEND: mysql
+      MODEL_CONTROL_PATH: /app/data/model_control_docker_local.db
       VECTOR_BACKEND: milvus
       MILVUS_URI: http://milvus:19530
       MILVUS_COLLECTION: financial_chunks
@@ -156,6 +175,8 @@ services:
     depends_on:
       mysql:
         condition: service_healthy
+      auth-init:
+        condition: service_completed_successfully
       milvus:
         condition: service_healthy
       ollama-init:

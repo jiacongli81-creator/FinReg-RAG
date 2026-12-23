@@ -13,6 +13,7 @@ __pycache__/
 .pytest_cache/
 data/app.db
 data/*.db
+data/auth_initial_credentials.txt
 data/backups/
 data/conversion_report.csv
 data/test/evaluation_cases.json

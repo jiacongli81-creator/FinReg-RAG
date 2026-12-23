@@ -1,0 +1,6 @@
+# Rebuild only application sources from the already installed local runtime.
+# Useful when Docker Hub is temporarily unavailable; the normal Dockerfile
+# remains the reproducible clean build.
+FROM finreg-rag:local
+COPY app /app/app
+COPY scripts /app/scripts

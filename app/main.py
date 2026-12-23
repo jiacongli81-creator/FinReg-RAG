@@ -3,8 +3,8 @@ import hashlib
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, File, HTTPException, Query, UploadFile
-from fastapi.responses import HTMLResponse, Response
+from fastapi import FastAPI, File, HTTPException, Query, UploadFile, Request, Response as FastAPIResponse, Depends
+from fastapi.responses import HTMLResponse, Response, JSONResponse, RedirectResponse
 
 from .config import settings
 from .db import get_document_chunks, init_db, list_documents
@@ -31,6 +31,12 @@ from .workspace_store import (init_workspace_db, list_history, get_history, dele
                               add_tag, rename_tag, delete_tag, get_document_tags,
                               set_document_tags, list_update_runs, get_source_file,
                               finalize_import)
+from . import model_control
+from . import auth_store
+from pydantic import BaseModel, Field
+import os
+import urllib.request
+import json
 
 
 @asynccontextmanager
@@ -38,6 +44,8 @@ async def lifespan(_: FastAPI):
     init_db()
     init_law_db()
     init_workspace_db()
+    model_control.init_control()
+    auth_store.init_auth()
     if settings.vector_backend == "milvus":
         sync_existing_vectors()
     warm_fast_retrieval()
@@ -45,6 +53,136 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title=settings.app_name, version="0.1.0", lifespan=lifespan)
+
+
+@app.middleware('http')
+async def require_login(request: Request, call_next):
+    path = request.url.path
+    public = path in ('/health', '/login', '/auth/login', '/auth/me')
+    if not public:
+        user = auth_store.session_user(request.cookies.get('finreg_session'))
+        if user is None or (path.startswith('/admin') and user['role'] != 'admin'):
+            if path in ('/', '/test', '/legacy-test', '/laws-ui', '/admin-ui'):
+                return RedirectResponse('/login', status_code=303)
+            return JSONResponse({'detail': '请先登录' if user is None else '需要管理员权限'},
+                                status_code=401 if user is None else 403)
+        if request.method not in ('GET', 'HEAD', 'OPTIONS'):
+            origin = request.headers.get('origin')
+            if origin and origin != str(request.base_url).rstrip('/'):
+                return JSONResponse({'detail': '请求来源不匹配'}, status_code=403)
+        request.state.user = user
+    response = await call_next(request)
+    if path in ('/login', '/auth/login', '/auth/me') or path.startswith('/admin'):
+        response.headers['Cache-Control'] = 'no-store'
+    return response
+
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+class ModelRequest(BaseModel):
+    kind: str
+    provider: str
+    name: str = Field(min_length=1, max_length=200)
+    base_url: str = ''
+    credential_env: str = ''
+
+
+def require_admin(request: Request) -> dict:
+    user = model_control.session_user(request.cookies.get('finreg_session'))
+    if user is None:
+        raise HTTPException(status_code=401, detail='请先登录管理员账号')
+    if user['role'] != 'admin':
+        raise HTTPException(status_code=403, detail='需要管理员权限')
+    if request.method not in ('GET', 'HEAD'):
+        origin = request.headers.get('origin')
+        if origin and origin != str(request.base_url).rstrip('/'):
+            raise HTTPException(status_code=403, detail='请求来源不匹配')
+    return user
+
+
+@app.post('/auth/login')
+def auth_login(payload: LoginRequest, response: FastAPIResponse, request: Request) -> dict:
+    result = model_control.login(payload.username, payload.password)
+    if not result:
+        raise HTTPException(status_code=401, detail='用户名或密码错误')
+    token, user = result
+    response.set_cookie('finreg_session', token, max_age=8 * 3600, httponly=True,
+                        samesite='strict', secure=request.url.scheme == 'https', path='/')
+    return user
+
+
+@app.get('/auth/me')
+def auth_me(request: Request) -> dict:
+    return model_control.session_user(request.cookies.get('finreg_session')) or {'role': 'guest'}
+
+
+@app.post('/auth/logout')
+def auth_logout(request: Request, response: FastAPIResponse) -> dict:
+    model_control.logout(request.cookies.get('finreg_session'))
+    response.delete_cookie('finreg_session', path='/')
+    return {'ok': True}
+
+
+@app.get('/admin-ui', include_in_schema=False, response_class=HTMLResponse)
+def admin_page() -> HTMLResponse:
+    return HTMLResponse((Path(__file__).parent / 'admin.html').read_text(encoding='utf-8'))
+
+
+@app.get('/login', include_in_schema=False, response_class=HTMLResponse)
+def login_page() -> HTMLResponse:
+    return HTMLResponse((Path(__file__).parent / 'login.html').read_text(encoding='utf-8'))
+
+
+@app.get('/', include_in_schema=False)
+def home() -> RedirectResponse:
+    return RedirectResponse('/test', status_code=303)
+
+
+@app.get('/admin/models')
+def admin_models(_: dict = Depends(require_admin)) -> dict:
+    return {'models': model_control.models(), 'events': model_control.events()}
+
+
+@app.post('/admin/models')
+def add_model(payload: ModelRequest, _: dict = Depends(require_admin)) -> dict:
+    try:
+        return model_control.register(**payload.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=409, detail='模型可能已登记') from exc
+
+
+@app.post('/admin/models/{model_id}/activate')
+def activate_model(model_id: int, user: dict = Depends(require_admin)) -> dict:
+    target = next((m for m in model_control.models() if m['id'] == model_id), None)
+    if target is None:
+        raise HTTPException(status_code=404, detail='模型不存在')
+    try:
+        if target['kind'] == 'embedding':
+            return model_control.switch_embedding(model_id, user['username'])
+        if target['kind'] == 'reranker' and not target['active']:
+            from .services.reranker import _model
+            instance = _model(target['name'])
+            list(instance.rerank('测试', ['测试片段'], batch_size=1))
+        if target['kind'] == 'llm' and target['provider'] == 'openai_compatible' and not target['active']:
+            key = os.getenv(target['credential_env']) if target['credential_env'] else None
+            if not target['base_url'] or not key:
+                raise RuntimeError('请先配置问答模型的服务地址和凭据环境变量')
+            body = json.dumps({'model': target['name'], 'messages': [{'role': 'user', 'content': '请回复：测试'}],
+                               'max_tokens': 8}).encode()
+            req = urllib.request.Request(target['base_url'].rstrip('/') + '/chat/completions',
+                data=body, headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key})
+            with urllib.request.urlopen(req, timeout=30) as response:
+                json.load(response)
+        return model_control.activate(model_id, user['username'])
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=409, detail=f'模型验证或切换失败：{exc}') from exc
 
 
 @app.get("/test", include_in_schema=False, response_class=HTMLResponse)
@@ -97,9 +235,9 @@ def health() -> dict:
         "status": "ok",
         "database": str(settings.database_path) if settings.database_backend == "sqlite" else f"mysql://{settings.mysql_host}:{settings.mysql_port}/{settings.mysql_database}",
         "database_backend": settings.database_backend,
-        "llm_provider": settings.llm_provider,
-        "embedding_provider": settings.embedding_provider,
-        "embedding_model": settings.embedding_model,
+        "llm_provider": model_control.active('llm')['provider'],
+        "embedding_provider": model_control.active('embedding')['provider'],
+        "embedding_model": model_control.active('embedding')['name'],
         "vector_backend": settings.vector_backend,
         "rag_orchestrator": "langchain",
         "mineru": mineru_status(),
@@ -179,7 +317,7 @@ def ask(request: QueryRequest) -> QueryResponse:
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     elapsed_ms = round((time.perf_counter() - started) * 1000)
-    provider = settings.llm_provider
+    provider = model_control.active('llm')['provider']
     return QueryResponse(answer=answer, confidence=confidence, sources=sources, elapsed_ms=elapsed_ms,
                          llm_provider=provider, mode=request.mode, history_id=history_id)
 

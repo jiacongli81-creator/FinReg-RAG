@@ -22,11 +22,17 @@ def _tokens(text: str) -> list[str]:
 
 
 def embed(text: str) -> list[float]:
-    if settings.embedding_provider == "ollama":
-        payload = json.dumps({"model": settings.embedding_model, "input": text,
+    from ..model_control import active
+    model = active('embedding')
+    return embed_with(text, model)
+
+
+def embed_with(text: str, model: dict) -> list[float]:
+    if model['provider'] == "ollama":
+        payload = json.dumps({"model": model['name'], "input": text,
                               "keep_alive": settings.embedding_keep_alive}).encode("utf-8")
         request = urllib.request.Request(
-            settings.embedding_base_url.rstrip("/") + "/api/embed",
+            (model['base_url'] or settings.embedding_base_url).rstrip("/") + "/api/embed",
             data=payload,
             headers={"Content-Type": "application/json"},
             method="POST",
@@ -36,14 +42,14 @@ def embed(text: str) -> list[float]:
                 result = json.loads(response.read().decode("utf-8"))
         except (urllib.error.URLError, TimeoutError) as exc:
             raise RuntimeError(
-                f"无法连接 Ollama ({settings.embedding_base_url})，请启动 Ollama 并确认模型 {settings.embedding_model} 已安装"
+                f"无法连接 Ollama，请确认模型 {model['name']} 已安装"
             ) from exc
         embeddings = result.get("embeddings")
         if not embeddings or not embeddings[0]:
             raise RuntimeError("Ollama 返回了空 embedding")
         return embeddings[0]
-    if settings.embedding_provider != "hash":
-        raise RuntimeError(f"不支持的 EMBEDDING_PROVIDER: {settings.embedding_provider}")
+    if model['provider'] != "hash":
+        raise RuntimeError(f"不支持的 EMBEDDING_PROVIDER: {model['provider']}")
     vector = [0.0] * DIMENSION
     for token in _tokens(text):
         digest = hashlib.blake2b(token.encode("utf-8"), digest_size=8).digest()

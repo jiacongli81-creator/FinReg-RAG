@@ -54,7 +54,8 @@ def warm_fast_retrieval() -> None:
     rows = get_chunks(True)
     if rows:
         rank_keywords("金融", rows, limit=1)
-    if settings.embedding_provider == "ollama":
+    from ..model_control import active
+    if active('embedding')['provider'] == "ollama":
         try:
             embed("金融制度问答预热")
         except RuntimeError as exc:
@@ -115,7 +116,9 @@ def question_answer_chain():
 def query(question: str, top_k: int | None, only_valid: bool, mode: str = "fast") -> tuple[str, str, list[dict], int]:
     if mode not in {"fast", "smart"}:
         raise ValueError(f"Unsupported query mode: {mode}")
-    result = question_answer_chain().invoke(
-        {"question": question, "top_k": top_k, "only_valid": only_valid, "mode": mode}
-    )
+    from ..model_control import MODEL_LOCK
+    with MODEL_LOCK:
+        result = question_answer_chain().invoke(
+            {"question": question, "top_k": top_k, "only_valid": only_valid, "mode": mode}
+        )
     return result["answer"], result["confidence"], result["sources"], result["history_id"]

@@ -2,6 +2,8 @@
 
 `compose.yaml` 启动 FastAPI、MySQL、Ollama 和 Milvus Standalone。Milvus 使用官方嵌入式 etcd 与本地存储模式，端口 `19530` 仅绑定本机。智能档仍使用现有交叉编码器和配置的回答模型。
 
+`auth-init` 在 MySQL 容器内创建独立的 `finreg_auth` 数据库并授权应用账号。登录数据不与 `finreg_rag` 知识库混用。首次创建两个账号可运行 `docker compose run --rm --no-deps api python scripts/bootstrap_users.py`；它只在账号和凭据文件都不存在时创建，初始密码写入 Git 忽略的 `data/auth_initial_credentials.txt`。进入 `/test` 前必须登录，普通用户不能使用 `/admin-ui`。如需增加账号，可运行 `docker compose exec api python scripts/create_user.py <用户名> --role user`，创建管理员改为 `--role admin`。
+
 本机的 Ollama 服务已通过 Compose 的 `gpus: all` 使用 NVIDIA GPU。可运行 `docker compose exec ollama ollama ps` 查看已加载模型的 `PROCESSOR` 列；显示 `100% GPU` 表示模型推理在显卡上执行。此配置要求 Docker Desktop 的 Linux/WSL2 引擎能访问 NVIDIA 显卡。要在其他没有 GPU 的机器运行，需移除 `compose.yaml` 中 Ollama 的 `gpus: all`。
 
 ## D 盘存储

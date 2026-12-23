@@ -1,5 +1,26 @@
 # 金融制度 RAG 后端
 
+## 管理员登录与模型切换
+
+工作台入口 `http://127.0.0.1:8000/test` 现在必须登录。Docker 部署会在同一个 MySQL 容器内创建独立的 `finreg_auth` 数据库，专门保存用户角色、加盐密码哈希及会话；文档库仍是 `finreg_rag`。首次启动已用 `scripts/bootstrap_users.py` 创建 `admin`（管理员）和 `user`（普通用户），初始密码仅保存在本机 Git 忽略的 `data/auth_initial_credentials.txt`，不会出现在镜像或仓库。模型管理入口位于 `http://127.0.0.1:8000/admin-ui`，仅管理员可进入。更多账号可在项目目录运行：
+
+```powershell
+.\.venv\Scripts\python.exe .\scripts\create_user.py admin --role admin
+```
+
+Docker 中可运行 `docker compose exec api python scripts/create_user.py <新用户名> --role user`，管理员账号使用 `--role admin`。脚本会交互读取密码。未登录访问工作台会跳转到登录页，API 返回 401；普通用户可问答和查看资料，但访问管理接口返回 403。会话使用 8 小时有效的 HttpOnly Cookie。模型登记和切换记录保存在独立文件：本地版 `data/model_control.db`，Docker 云端版 `data/model_control_docker.db`，本地模型版 `data/model_control_docker_local.db`；这些文件不保存用户密码。本地 SQLite 开发模式的登录库是单独的 `data/auth.db`。
+
+管理页支持登记 **已有** 的 Embedding、重排和问答模型，以及验证、切换和查看操作记录。登记不自动下载模型，也不在网页中填写 API 密钥。当前适配器分别是 Ollama/Hash、FastEmbed 交叉编码器、OpenAI 兼容 API/本地摘录。默认登记项目现有 `.env` 模型；已经登记后的选择会保存在控制数据库中，重启仍生效。
+
+新增模型的步骤：
+
+1. 在相应服务中安装或配置模型。Ollama Embedding 模型需先 `ollama pull <模型名>`；FastEmbed 重排模型需可由当前 `fastembed` 环境加载；问答模型需提供兼容 `/chat/completions` 的地址。
+2. 若是远程问答模型，在服务端 `.env` 或容器环境设置密钥，例如 `LLM_API_KEY=...`，重启服务。管理页只填写**环境变量名**，不填写密钥本身。
+3. 管理员在模型管理页登记模型类型、适配器、模型名称、服务地址与凭据环境变量名，点击“验证并切换”。重排模型会做一次本地推理检查，问答模型会做一次短请求检查。
+4. 更换 Embedding 会为当前所有就绪片段重新生成向量；使用 Milvus 时先建立新集合，完成后再切换。此操作可能耗时较长，期间同一服务进程中的问答和导入会等待。务必在单个 API 工作进程中执行，且先备份 `data/` 和 Milvus 数据；如果模型验证或建库失败，当前模型保持不变。不同 Embedding 模型的向量不可混用。切换后用固定评测题重新检查召回质量。
+
+当前模型登记只支持已有的三类适配器；接入新的推理协议需要先在 `app/services/embeddings.py`、`reranker.py` 或 `llm.py` 实现适配器。管理页不会从任意仓库下载、执行或安装代码。
+
 Docker + Milvus Standalone 部署见 [docker/README.md](docker/README.md)。容器中 MySQL 保存文档与历史，Milvus 执行向量检索；本机原有运行方式仍可使用 `VECTOR_BACKEND=local`。
 
 ## 工作台功能

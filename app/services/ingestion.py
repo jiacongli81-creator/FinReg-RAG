@@ -71,6 +71,12 @@ def _chunk_pages(pages: list[tuple[int, str]]) -> list[dict[str, Any]]:
 
 
 def ingest_file(path: Path) -> dict[str, Any]:
+    from ..model_control import MODEL_LOCK
+    with MODEL_LOCK:
+        return _ingest_file(path)
+
+
+def _ingest_file(path: Path) -> dict[str, Any]:
     if path.suffix.lower() not in SUPPORTED:
         raise ValueError(f"Unsupported file type: {path.suffix}")
     document_id = str(uuid.uuid4())

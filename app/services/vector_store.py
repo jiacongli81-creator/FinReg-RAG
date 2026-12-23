@@ -17,11 +17,21 @@ def _client():
     return MilvusClient(uri=settings.milvus_uri)
 
 
-def _ensure_collection(dimension: int) -> None:
+def collection_name() -> str:
+    from ..model_control import active
+    from ..config import settings
+    model = active('embedding')
+    original = (model['provider'] == settings.embedding_provider and
+                model['name'] == settings.embedding_model and
+                model['base_url'] == settings.embedding_base_url)
+    return settings.milvus_collection if original else f"{settings.milvus_collection}_{model['id']}"
+
+
+def _ensure_collection(dimension: int, name: str | None = None) -> None:
     from pymilvus import DataType
 
     client = _client()
-    name = settings.milvus_collection
+    name = name or collection_name()
     if client.has_collection(name):
         description = client.describe_collection(name)
         fields = {field["name"]: field for field in description["fields"]}
@@ -43,23 +53,24 @@ def _ensure_collection(dimension: int) -> None:
     client.create_collection(collection_name=name, schema=schema, index_params=indexes)
 
 
-def upsert_vectors(chunks: list[dict]) -> None:
+def upsert_vectors(chunks: list[dict], *, name: str | None = None) -> None:
     if not chunks:
         return
-    _ensure_collection(len(chunks[0]["embedding"]))
+    name = name or collection_name()
+    _ensure_collection(len(chunks[0]["embedding"]), name)
     data = [
         {"id": chunk["id"], "vector": chunk["embedding"],
          "document_id": chunk["document_id"], "validity": chunk.get("validity", "unknown")}
         for chunk in chunks
     ]
     for start in range(0, len(data), 128):
-        _client().upsert(collection_name=settings.milvus_collection, data=data[start:start + 128])
+        _client().upsert(collection_name=name, data=data[start:start + 128])
 
 
 def search_vectors(vector: list[float], limit: int, only_valid: bool) -> list[tuple[str, float]]:
     _ensure_collection(len(vector))
     results = _client().search(
-        collection_name=settings.milvus_collection,
+        collection_name=collection_name(),
         data=[vector], limit=limit,
         filter='validity != "invalid"' if only_valid else "",
         search_params={"metric_type": "COSINE"},
@@ -77,10 +88,10 @@ def sync_existing_vectors(*, force: bool = False) -> int:
         selected = rows[start:start + 128]
         if not force:
             existing = _client().get(
-                collection_name=settings.milvus_collection,
+                collection_name=collection_name(),
                 ids=[row["id"] for row in selected],
                 output_fields=["id"],
-            ) if _client().has_collection(settings.milvus_collection) else []
+            ) if _client().has_collection(collection_name()) else []
             existing_ids = {item["id"] for item in existing}
             selected = [row for row in selected if row["id"] not in existing_ids]
         batch = [
